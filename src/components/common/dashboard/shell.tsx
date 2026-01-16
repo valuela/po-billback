@@ -32,8 +32,8 @@ import { Badge } from "@/components/ui/badge";
 import {
   LayoutDashboard,
   Settings,
-  AppWindow,
-  Users,
+  FileUp,
+  Receipt,
   Menu,
   LogOut,
   Search,
@@ -47,16 +47,17 @@ function iconFor(key: NavItem["icon"]) {
   switch (key) {
     case "overview":
       return <LayoutDashboard className="h-4 w-4" />;
+    case "ingestion":
+      return <FileUp className="h-4 w-4" />;
+    case "invoices":
+      return <Receipt className="h-4 w-4" />;
     case "settings":
       return <Settings className="h-4 w-4" />;
-    case "app":
-      return <AppWindow className="h-4 w-4" />;
-    case "users":
-      return <Users className="h-4 w-4" />;
     default:
       return null;
   }
 }
+
 
 function initialsFromEmail(email: string) {
   if (!email) return "U";
@@ -167,9 +168,9 @@ export function DashboardShell({
               </div>
             ) : (
               <div className="rounded-xl bg-muted p-3">
-                <p className="text-xs font-medium">Boilerplate tip</p>
+                <p className="text-xs font-medium">Some tex title</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Replace nav routes with your app modules.
+                  Some text here
                 </p>
               </div>
             )}
@@ -266,7 +267,7 @@ export function DashboardShell({
                     </div>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem asChild>
-                      <Link href="/dashboard/settings" className="flex items-center gap-2">
+                      <Link href="/settings" className="flex items-center gap-2">
                         <Settings className="h-4 w-4" />
                         Settings
                       </Link>
@@ -303,8 +304,8 @@ function BrandBlock({ collapsed }: { collapsed?: boolean }) {
       <div className="h-10 w-10 rounded-2xl bg-primary" aria-hidden="true" />
       {!collapsed && (
         <div className="leading-tight">
-          <p className="text-sm font-semibold">SaaS Admin</p>
-          <p className="text-xs text-muted-foreground">Next.js + Supabase + Shadcn</p>
+          <p className="text-sm font-semibold">PO Billback</p>
+          <p className="text-xs text-muted-foreground">by cymliving</p>
         </div>
       )}
     </div>

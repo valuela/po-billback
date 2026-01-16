@@ -1,7 +1,7 @@
 export type NavItem = {
   href: string;
   label: string;
-  icon: "overview" | "app" | "users" | "settings";
+  icon: "overview" | "ingestion" | "invoices" | "settings";
   badge?: string;
 };
 
@@ -15,14 +15,17 @@ export const DASHBOARD_NAV: NavSection[] = [
     title: "Workspace",
     items: [
       { href: "/dashboard", label: "Overview", icon: "overview" },
-      { href: "/dashboard/app", label: "App", icon: "app", badge: "New" },
+      {
+        href: "/invoice-ingestion",
+        label: "Invoice Ingestion",
+        icon: "ingestion",
+        badge: "New",
+      },
+      { href: "/invoices", label: "Invoices", icon: "invoices" },
     ],
   },
   {
     title: "Admin",
-    items: [
-      { href: "/dashboard/admin/users", label: "Users", icon: "users" },
-      { href: "/dashboard/settings", label: "Settings", icon: "settings" },
-    ],
+    items: [{ href: "/settings", label: "Settings", icon: "settings" }],
   },
 ];
