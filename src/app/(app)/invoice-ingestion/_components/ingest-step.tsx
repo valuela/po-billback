@@ -1,28 +1,20 @@
 "use client";
 
 import * as React from "react";
+import { UploadCloud, FileText, Loader2, CheckCircle2, XCircle } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Separator } from "@/components/ui/separator";
+import { Card } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
 
-import { CheckCircle2, FileUp, Loader2, Trash2 } from "lucide-react";
+import { createClient } from "@/utils/supabase/client";
 
 import type {
     UploadFile,
-    ExtractStatus,
     ExtractResult,
     ApiExtractResult,
     MatchStatus,
-} from "./types";
-
-function updateResultByUploadId(uploadId: string, patch: Partial<ExtractResult>) {
-    setResults((prev) =>
-        prev.map((r) => (r.uploadId === uploadId ? { ...r, ...patch } : r))
-    );
-}
-
+} from "../_components/types";
 
 function truncateFilename(name: string, max = 32) {
     if (!name) return "";
@@ -30,614 +22,401 @@ function truncateFilename(name: string, max = 32) {
     return name.slice(0, Math.max(0, max - 1)) + "…";
 }
 
-
-// ---------- Safe helpers (no `any`) ----------
-function isRecord(v: unknown): v is Record<string, unknown> {
-    return typeof v === "object" && v !== null;
+function isPdf(file: File) {
+    return file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
 }
 
-function isApiExtractResult(v: unknown): v is ApiExtractResult {
-    if (!isRecord(v)) return false;
-    if (typeof v.fileName !== "string") return false;
-    if (typeof v.id !== "string") return false;
-    if (typeof v.status !== "string") return false;
-    return true;
+function badgeVariantForStatus(status: MatchStatus):
+    | "default"
+    | "secondary"
+    | "destructive"
+    | "outline" {
+    if (status === "Matched") return "default";
+    if (status === "Needs Review") return "secondary";
+    if (status === "No Match") return "outline";
+    if (status === "Failed") return "destructive";
+    return "secondary";
 }
 
-// ---------- Component ----------
+function labelForStatus(status: MatchStatus) {
+    return status;
+}
+
 export default function IngestStep({ onContinue }: { onContinue: () => void }) {
-    // Upload
     const [uploads, setUploads] = React.useState<UploadFile[]>([]);
-
-    // Extract + Match
-    const [extractState, setExtractState] =
-        React.useState<ExtractStatus>("Idle");
-    const [extractProgress, setExtractProgress] = React.useState(0);
     const [results, setResults] = React.useState<ExtractResult[]>([]);
+    const [isBusy, setIsBusy] = React.useState(false);
+    const isBusyRef = React.useRef(false);
+    const pendingRef = React.useRef<UploadFile[]>([]);
+    const [dragActive, setDragActive] = React.useState(false);
 
-    const selectedFiles = React.useMemo(() => uploads.map((u) => u.file), [uploads]);
+    function updateResultByUploadId(uploadId: string, patch: Partial<ExtractResult>) {
+        setResults((prev) =>
+            prev.map((r) => (r.uploadId === uploadId ? { ...r, ...patch } : r))
+        );
+    }
 
-    // -------------------------------
-    // Add files (from browse or drop)
-    // -------------------------------
-    function addFiles(picked: File[]) {
-        if (picked.length === 0) return;
+    function addFiles(fileList: FileList | File[]) {
+        const arr = Array.from(fileList);
+        const pdfs = arr.filter(isPdf);
+        if (pdfs.length === 0) return;
 
-        const filtered = picked.filter((f) => {
-            const isPdf =
-                f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf");
-            const isImage = f.type.startsWith("image/");
-            return isPdf || isImage;
-        });
+        const newUploads = pdfs.map((file): UploadFile => ({
+            id: crypto.randomUUID(),
+            file,
+            status: "uploading",
+            progress: 0,
+        }));
 
-        setUploads((prev) => {
-            const existingKeys = new Set(prev.map((u) => `${u.file.name}:${u.file.size}`));
-            const next: UploadFile[] = [...prev];
+        setUploads((prev) => [...newUploads, ...prev]);
 
-            for (const f of filtered) {
-                const key = `${f.name}:${f.size}`;
-                if (existingKeys.has(key)) continue;
+        // enqueue new uploads for processing
+        pendingRef.current.push(...newUploads);
+        void kickProcess();
 
-                next.push({
-                    id: crypto.randomUUID(),
-                    file: f,
-                    status: "uploading",
-                    progress: 0,
+        // Create placeholders right away (so UI shows immediately)
+        const placeholders = newUploads.map((u): ExtractResult => ({
+            id: crypto.randomUUID(),
+            uploadId: u.id,
+            fileName: u.file.name,
+            status: "Processing",
+            vendor: "Uploading…",
+            invoiceNumber: "—",
+            poNumber: "—",
+            totalAmount: null,
+            itemsCount: 0,
+            confidence: null,
+            notes: null,
+            storagePath: null,
+        }));
+
+        setResults((prev) => [...placeholders, ...prev]);
+    }
+
+    async function uploadAllToStorageImmediate(currentUploads: UploadFile[]) {
+        const supabase = createClient();
+
+        const tasks = currentUploads.map(async (u) => {
+            const safeName = u.file.name.replace(/[^\w.\-() ]+/g, "_");
+            const storagePath = `invoice-ingestion/${crypto.randomUUID()}_${safeName}`;
+
+            const { error } = await supabase.storage
+                .from("invoices")
+                .upload(storagePath, u.file, {
+                    contentType: u.file.type || "application/pdf",
+                    upsert: false,
                 });
-            }
 
-            return next;
+            if (error) throw new Error(error.message);
+            return { uploadId: u.id, storagePath };
         });
 
-        // Reset extraction when files change
-        setExtractState("Idle");
-        setExtractProgress(0);
-        setResults([]);
-        lastExtractKeyRef.current = "";
-    }
+        const settled = await Promise.allSettled(tasks);
 
-    function onPickFiles(e: React.ChangeEvent<HTMLInputElement>) {
-        addFiles(Array.from(e.target.files ?? []));
-        e.target.value = "";
-    }
+        settled.forEach((s, i) => {
+            const uploadId = currentUploads[i].id;
 
-    // --------------------------------
-    // Upload animation (fake progress)
-    // --------------------------------
-    const intervalsRef = React.useRef<Map<string, number>>(new Map());
-
-    React.useEffect(() => {
-        // start an interval for each "uploading" file
-        for (const u of uploads) {
-            if (u.status !== "uploading") continue;
-            if (intervalsRef.current.has(u.id)) continue;
-
-            let p = u.progress;
-
-            const timerId = window.setInterval(() => {
-                p += Math.floor(Math.random() * 14 + 6); // +6..+19
-                if (p >= 100) p = 100;
+            if (s.status === "fulfilled") {
+                // Mark upload done and attach storagePath
+                updateResultByUploadId(uploadId, {
+                    storagePath: s.value.storagePath,
+                    vendor: "Uploaded ✓",
+                });
 
                 setUploads((prev) =>
-                    prev.map((x) => (x.id === u.id ? { ...x, progress: p } : x))
+                    prev.map((x) => (x.id === uploadId ? { ...x, status: "done" } : x))
                 );
+            } else {
+                updateResultByUploadId(uploadId, {
+                    status: "Failed",
+                    vendor: "Upload failed",
+                    notes: s.reason instanceof Error ? s.reason.message : "Upload failed",
+                });
 
-                if (p === 100) {
-                    window.clearInterval(timerId);
-                    intervalsRef.current.delete(u.id);
-
-                    setUploads((prev) =>
-                        prev.map((x) =>
-                            x.id === u.id ? { ...x, status: "done", progress: 100 } : x
-                        )
-                    );
-                }
-            }, 220);
-
-            intervalsRef.current.set(u.id, timerId);
-        }
-
-        return () => {
-            // don’t clear intervals on each render
-        };
-    }, [uploads]);
-
-    React.useEffect(() => {
-        // cleanup on unmount
-        return () => {
-            for (const [, id] of intervalsRef.current.entries()) {
-                window.clearInterval(id);
+                setUploads((prev) =>
+                    prev.map((x) => (x.id === uploadId ? { ...x, status: "done" } : x))
+                );
             }
-            intervalsRef.current.clear();
-        };
-    }, []);
+        });
 
-    function removeFile(uploadId: string) {
-        const timerId = intervalsRef.current.get(uploadId);
-        if (timerId) {
-            window.clearInterval(timerId);
-            intervalsRef.current.delete(uploadId);
-        }
+        // return only successful uploads (to be processed)
+        const ok = settled
+            .map((s, i) => ({ s, u: currentUploads[i] }))
+            .filter((x) => x.s.status === "fulfilled")
+            .map((x) => ({
+                uploadId: x.u.id,
+                fileName: x.u.file.name,
+                storagePath: (x.s as PromiseFulfilledResult<{ uploadId: string; storagePath: string }>).value
+                    .storagePath,
+            }));
 
-        setUploads((prev) => prev.filter((u) => u.id !== uploadId));
-
-        // reset extract
-        setExtractState("Idle");
-        setExtractProgress(0);
-        setResults([]);
-        lastExtractKeyRef.current = "";
+        return ok;
     }
 
-    function clearAll() {
-        for (const [, id] of intervalsRef.current.entries()) {
-            window.clearInterval(id);
-        }
-        intervalsRef.current.clear();
+    async function processExtractMatchQueue(
+        items: { uploadId: string; fileName: string; storagePath: string }[],
+        concurrency = 2
+    ) {
+        let idx = 0;
 
-        setUploads([]);
-        setExtractState("Idle");
-        setExtractProgress(0);
-        setResults([]);
-        lastExtractKeyRef.current = "";
-    }
-
-    const doneCount = uploads.filter((u) => u.status === "done").length;
-    const uploadingCount = uploads.filter((u) => u.status === "uploading").length;
-
-    const overallUploadProgress = React.useMemo(() => {
-        if (uploads.length === 0) return 0;
-        const sum = uploads.reduce((acc, u) => acc + u.progress, 0);
-        return Math.round(sum / uploads.length);
-    }, [uploads]);
-
-    const allUploaded = uploads.length > 0 && doneCount === uploads.length;
-
-    // --------------------------------
-    // Extract + Match
-    // --------------------------------
-    const lastExtractKeyRef = React.useRef<string>("");
-
-    const extractKey = React.useMemo(() => {
-        return uploads.map((u) => `${u.file.name}:${u.file.size}`).join("|");
-    }, [uploads]);
-
-    async function runExtractAndMatch() {
-        if (!allUploaded) return;
-        if (selectedFiles.length === 0) return;
-
-        setExtractState("Processing");
-        setExtractProgress(5);
-
-        // placeholders
-        setResults(
-            uploads.map((u) => ({
-                id: crypto.randomUUID(),
-                uploadId: u.id,
-                fileName: u.file.name,
+        async function runOne(x: { uploadId: string; fileName: string; storagePath: string }) {
+            updateResultByUploadId(x.uploadId, {
                 status: "Processing",
-                vendor: "—",
+                vendor: "Extracting & matching…",
                 invoiceNumber: "—",
                 poNumber: "—",
                 totalAmount: null,
                 itemsCount: 0,
                 confidence: null,
                 notes: null,
-                storagePath: null,
-            }))
-        );
-
-        let tickId: number | null = null;
-        tickId = window.setInterval(() => {
-            setExtractProgress((p) => {
-                if (p >= 90) return p;
-                return Math.min(90, p + Math.floor(Math.random() * 6 + 3));
             });
-        }, 400);
 
-        try {
-            const form = new FormData();
-            selectedFiles.forEach((f) => form.append("files", f));
-            form.append("mode", "mock");
-
-            const res = await fetch("/api/invoice-ingestion", {
+            const res = await fetch("/api/invoice-extract-match", {
                 method: "POST",
-                body: form,
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    fileName: x.fileName,
+                    storagePath: x.storagePath,
+                }),
             });
 
-            const json: unknown = await res.json();
+            const json = (await res.json()) as
+                | { ok: true; result: ApiExtractResult }
+                | { ok?: false; error?: string };
 
-            if (!res.ok) {
-                const msg =
-                    isRecord(json) && typeof json.error === "string"
-                        ? json.error
-                        : "Ingestion failed";
-                throw new Error(msg);
+            if (!res.ok || !("ok" in json) || json.ok !== true) {
+                updateResultByUploadId(x.uploadId, {
+                    status: "Failed",
+                    vendor: "Failed",
+                    notes: "error" in json ? json.error ?? "Failed to process invoice" : "Failed to process invoice",
+                });
+                return;
             }
 
-            const rawResults: unknown = isRecord(json) ? json.results : null;
-            const arrayResults = Array.isArray(rawResults) ? rawResults : [];
-            const apiResults = arrayResults.filter(isApiExtractResult);
+            const api = json.result;
 
-            setResults(
-                apiResults.map((r) => {
-                    const upload = uploads.find((u) => u.file.name === r.fileName) ?? null;
+            updateResultByUploadId(x.uploadId, {
+                status: api.status ?? "Needs Review",
+                vendor: api.vendor ?? "Unknown Vendor",
+                invoiceNumber: api.invoiceNumber ?? "-",
+                poNumber: api.poNumber ?? "-",
+                totalAmount: typeof api.totalAmount === "number" ? api.totalAmount : null,
+                itemsCount: api.items?.length ?? 0,
+                confidence: typeof api.confidence === "number" ? api.confidence : null,
+                notes: null,
+            });
+        }
 
-                    return {
-                        id: r.id,
-                        uploadId: upload?.id ?? null,
-                        fileName: r.fileName,
-                        status: r.status,
-                        vendor: r.vendor ?? "—",
-                        invoiceNumber: r.invoiceNumber ?? "—",
-                        poNumber: r.poNumber ?? "—",
-                        totalAmount: r.totalAmount ?? null,
-                        itemsCount: Array.isArray(r.items) ? r.items.length : 0,
-                        confidence: typeof r.confidence === "number" ? r.confidence : null,
-                        notes: typeof r.notes === "string" ? r.notes : null,
-                        storagePath: null,
-                    } satisfies ExtractResult;
-                })
-            );
+        async function worker() {
+            while (true) {
+                const current = idx;
+                idx += 1;
+                if (current >= items.length) return;
+                await runOne(items[current]);
+            }
+        }
 
-            setExtractProgress(100);
-            setExtractState("Done");
-        } catch (e: unknown) {
-            const msg = e instanceof Error ? e.message : String(e);
-            setResults((prev) =>
-                prev.map((x) => ({ ...x, status: "Failed", notes: msg }))
-            );
-            setExtractProgress(100);
-            setExtractState("Failed");
+        await Promise.all(Array.from({ length: Math.max(1, concurrency) }, () => worker()));
+    }
+
+    async function kickProcess() {
+        if (isBusyRef.current) return;
+
+        const batch = pendingRef.current.splice(0);
+        if (batch.length === 0) return;
+
+        isBusyRef.current = true;
+        setIsBusy(true);
+
+        try {
+            // 1) Upload everything ASAP (parallel)
+            const uploaded = await uploadAllToStorageImmediate(batch);
+
+            // 2) Queue ONLY extract+match (2 at a time)
+            await processExtractMatchQueue(uploaded, 2);
+
+            // ✅ auto-continue once this batch is done
+            const hasAnySuccess = results.some((r) => r.status !== "Failed");
+            if (hasAnySuccess) onContinue();
+
         } finally {
-            if (tickId) window.clearInterval(tickId);
+            isBusyRef.current = false;
+            setIsBusy(false);
+
+            // if user added more files while busy, run again
+            if (pendingRef.current.length > 0) {
+                void kickProcess();
+            }
         }
     }
 
-    // Auto-run extract once uploads finish
-    React.useEffect(() => {
-        if (!allUploaded) return;
-        if (!extractKey) return;
-        if (lastExtractKeyRef.current === extractKey) return;
-        if (extractState === "Processing") return;
-
-        lastExtractKeyRef.current = extractKey;
-        runExtractAndMatch();
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [allUploaded, extractKey]);
-
-    const canContinueToReview = extractState === "Done" && results.length > 0;
-
-    // ✅ Show ONE progress bar at a time
-    const showUploadBar = uploads.length > 0 && !allUploaded;
-    const showExtractBar = allUploaded && extractState === "Processing";
+    // Start is automatic; button removed
+    const hasQueued = uploads.some((u) => u.status === "uploading");
 
     return (
-        <Card className="rounded-2xl">
-            <CardHeader className="space-y-1">
-                <CardTitle className="text-base">Step 1 — Ingest</CardTitle>
-                <p className="text-sm text-muted-foreground">
-                    Upload invoices → we automatically extract & match line items.
-                </p>
-            </CardHeader>
-
-            <CardContent className="space-y-4">
-                <div className="rounded-2xl border bg-muted/20 p-5">
-                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="space-y-4">
+            <Card className="p-4">
+                <div
+                    className={[
+                        "relative rounded-xl border border-dashed p-6 transition",
+                        dragActive ? "bg-muted/50" : "bg-background",
+                    ].join(" ")}
+                    onDragEnter={(e) => {
+                        e.preventDefault();
+                        setDragActive(true);
+                    }}
+                    onDragOver={(e) => {
+                        e.preventDefault();
+                        setDragActive(true);
+                    }}
+                    onDragLeave={(e) => {
+                        e.preventDefault();
+                        setDragActive(false);
+                    }}
+                    onDrop={(e) => {
+                        e.preventDefault();
+                        setDragActive(false);
+                        if (e.dataTransfer.files?.length) addFiles(e.dataTransfer.files);
+                    }}
+                >
+                    <div className="flex flex-col items-center gap-2 text-center">
+                        <div className="grid h-12 w-12 place-items-center rounded-2xl bg-muted">
+                            <UploadCloud className="h-5 w-5" />
+                        </div>
                         <div>
-                            <div className="flex items-center gap-2">
-                                <FileUp className="h-4 w-4" />
-                                <p className="text-sm font-medium">Upload invoices</p>
-                            </div>
-                            <p className="mt-1 text-xs text-muted-foreground">
-                                Supported: PDF, JPG, PNG.
-                            </p>
+                            <p className="text-sm font-medium">Drag & drop invoices here</p>
+                            <p className="text-xs text-muted-foreground">PDF only • You can upload multiple files</p>
                         </div>
 
-                        <div className="flex items-center gap-2">
-                            <Button asChild className="rounded-xl gap-2">
-                                <label>
-                                    <input
-                                        type="file"
-                                        multiple
-                                        accept="application/pdf,image/*"
-                                        className="hidden"
-                                        onChange={onPickFiles}
-                                    />
-                                    <FileUp className="h-4 w-4" />
-                                    Choose files
-                                </label>
+                        <div className="mt-2 flex items-center gap-2">
+                            <Button
+                                type="button"
+                                variant="outline"
+                                onClick={() => {
+                                    const el = document.getElementById("invoice-files") as HTMLInputElement | null;
+                                    el?.click();
+                                }}
+                            >
+                                Choose files
                             </Button>
 
-                            <Button
-                                variant="ghost"
-                                onClick={clearAll}
-                                className="rounded-xl"
-                                disabled={uploads.length === 0 || extractState === "Processing"}
-                            >
-                                Clear
-                            </Button>
-
-                            <Button
-                                variant="secondary"
-                                className="rounded-xl"
-                                onClick={runExtractAndMatch}
-                                disabled={!allUploaded || extractState === "Processing"}
-                                title={!allUploaded ? "Wait for upload to finish" : ""}
-                            >
-                                Re-run Extract
-                            </Button>
+                            {isBusy || hasQueued ? (
+                                <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                                    <Loader2 className="h-4 w-4 animate-spin" />
+                                    Processing
+                                </div>
+                            ) : null}
                         </div>
+
+                        <input
+                            id="invoice-files"
+                            className="hidden"
+                            type="file"
+                            accept="application/pdf"
+                            multiple
+                            onChange={(e) => {
+                                if (!e.target.files) return;
+                                addFiles(e.target.files);
+                                e.currentTarget.value = "";
+                            }}
+                        />
                     </div>
-
-                    {uploads.length === 0 && <DragDropBox onFiles={addFiles} />}
-
-                    {uploads.length > 0 && (
-                        <div className="mt-4 space-y-3">
-                            <div className="flex flex-wrap items-center gap-2">
-                                <Badge className="rounded-full">Files: {uploads.length}</Badge>
-                                <Badge variant="secondary" className="rounded-full">
-                                    Uploaded: {doneCount}
-                                </Badge>
-                                <Badge variant="outline" className="rounded-full">
-                                    Uploading: {uploadingCount}
-                                </Badge>
-                            </div>
-
-                            {showUploadBar && (
-                                <UnifiedProgress
-                                    title="Uploading"
-                                    value={overallUploadProgress}
-                                    rightText={`${overallUploadProgress}%`}
-                                />
-                            )}
-
-                            {showExtractBar && (
-                                <UnifiedProgress
-                                    title="Extracting & matching"
-                                    value={extractProgress}
-                                    rightText={`${extractProgress}%`}
-                                    leftIcon={
-                                        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-                                    }
-                                />
-                            )}
-                            {/* ✅ progress bars auto-hide when done */}
-                        </div>
-                    )}
                 </div>
+            </Card>
 
-                {/* Results */}
-                <div className="overflow-hidden rounded-xl border bg-background">
-                    {results.length === 0 ? (
-                        <div className="p-4">
-                            <p className="text-sm text-muted-foreground">
-                                Results will appear here after extraction.
-                            </p>
-                        </div>
-                    ) : (
-                        results.map((r) => (
-                            <div key={r.id} className="px-3 py-3">
-                                <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                                    <div className="flex items-start justify-between gap-3">
-                                        <div className="min-w-0">
-                                            {/* Vendor (bold) */}
-                                            <div className="truncate text-sm font-semibold">
-                                                {r.vendor || "Unknown Vendor"}
-                                            </div>
+            {/* Results */}
+            <div className="space-y-2">
+                {results.length === 0 ? (
+                    <div className="rounded-xl border bg-background p-8 text-center text-sm text-muted-foreground">
+                        Upload PDFs to begin.
+                    </div>
+                ) : (
+                    results.map((r) => {
+                        const statusIcon =
+                            r.status === "Processing" ? (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : r.status === "Failed" ? (
+                                <XCircle className="h-4 w-4" />
+                            ) : (
+                                <CheckCircle2 className="h-4 w-4" />
+                            );
 
-                                            {/* Invoice# + PO# */}
-                                            <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                                                <span>
-                                                    Invoice#:{" "}
-                                                    <span className="font-medium text-foreground">
-                                                        {r.invoiceNumber || "-"}
-                                                    </span>
-                                                </span>
-                                                <span>
-                                                    PO#:{" "}
-                                                    <span className="font-medium text-foreground">{r.poNumber || "-"}</span>
-                                                </span>
-                                            </div>
-
-                                            {/* Total + Items in 1 clean row (no container) */}
-                                            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                                                <span>
-                                                    Total:{" "}
-                                                    <span className="font-medium text-foreground tabular-nums">
-                                                        {typeof r.totalAmount === "number"
-                                                            ? r.totalAmount.toLocaleString("en-US", {
-                                                                style: "currency",
-                                                                currency: "USD",
-                                                            })
-                                                            : "-"}
-                                                    </span>
-                                                </span>
-
-                                                <span>•</span>
-
-                                                <span>
-                                                    Items:{" "}
-                                                    <span className="font-medium text-foreground">{r.itemsCount}</span>
-                                                </span>
-
-                                                {typeof r.confidence === "number" ? (
-                                                    <>
-                                                        <span>•</span>
-                                                        <span>
-                                                            Confidence:{" "}
-                                                            <span className="font-medium text-foreground">{r.confidence}%</span>
-                                                        </span>
-                                                    </>
-                                                ) : null}
-                                            </div>
-
-                                            {/* Filename (very small) */}
-                                            <div className="mt-1 truncate text-[10px] text-muted-foreground"
-                                                title={r.fileName}
-                                            >
-                                                {truncateFilename(r.fileName, 32)}
-                                            </div>
+                        return (
+                            <Card key={r.id} className="p-4">
+                                <div className="flex items-start justify-between gap-3">
+                                    <div className="min-w-0">
+                                        <div className="flex items-center gap-2">
+                                            <FileText className="h-4 w-4 text-muted-foreground" />
+                                            <Badge variant={badgeVariantForStatus(r.status)} className="gap-1">
+                                                {statusIcon}
+                                                {labelForStatus(r.status)}
+                                            </Badge>
                                         </div>
-                                    </div>
 
+                                        {/* Vendor */}
+                                        <div className="mt-2 truncate text-sm font-semibold">
+                                            {r.vendor || "Unknown Vendor"}
+                                        </div>
 
+                                        {/* Invoice# + PO# */}
+                                        <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                                            <span>
+                                                Invoice#: <span className="font-medium text-foreground">{r.invoiceNumber || "-"}</span>
+                                            </span>
+                                            <span>
+                                                PO#: <span className="font-medium text-foreground">{r.poNumber || "-"}</span>
+                                            </span>
+                                        </div>
 
+                                        {/* Total + Items */}
+                                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                                            <span>
+                                                Total:{" "}
+                                                <span className="font-medium text-foreground tabular-nums">
+                                                    {typeof r.totalAmount === "number"
+                                                        ? r.totalAmount.toLocaleString("en-US", {
+                                                            style: "currency",
+                                                            currency: "USD",
+                                                        })
+                                                        : "-"}
+                                                </span>
+                                            </span>
 
-                                    <div className="flex items-center gap-2">
-                                        <InvoiceStatusPill status={r.status} />
-                                        <Button
-                                            variant="ghost"
-                                            size="icon"
-                                            className="rounded-xl"
-                                            aria-label="Remove"
-                                            onClick={() => {
-                                                if (r.uploadId) removeFile(r.uploadId);
-                                            }}
-                                            disabled={!r.uploadId || extractState === "Processing"}
-                                            title={!r.uploadId ? "Cannot remove" : "Remove file"}
+                                            <span>•</span>
+
+                                            <span>
+                                                Items: <span className="font-medium text-foreground">{r.itemsCount}</span>
+                                            </span>
+
+                                            {typeof r.confidence === "number" ? (
+                                                <>
+                                                    <span>•</span>
+                                                    <span>
+                                                        Confidence:{" "}
+                                                        <span className="font-medium text-foreground">{r.confidence}%</span>
+                                                    </span>
+                                                </>
+                                            ) : null}
+                                        </div>
+
+                                        {/* Filename */}
+                                        <div
+                                            className="mt-1 truncate text-[10px] text-muted-foreground"
+                                            title={r.fileName}
                                         >
-                                            <Trash2 className="h-4 w-4" />
-                                        </Button>
+                                            {truncateFilename(r.fileName, 36)}
+                                        </div>
+
+                                        {r.notes ? (
+                                            <div className="mt-2 text-xs text-destructive">{r.notes}</div>
+                                        ) : null}
                                     </div>
                                 </div>
-                                <Separator className="mt-3" />
-                            </div>
-                        ))
-                    )}
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                    <div className="text-xs text-muted-foreground">
-                        Next: Review will let users confirm every line item match.
-                    </div>
-
-                    <Button
-                        className="rounded-xl"
-                        disabled={!canContinueToReview}
-                        onClick={onContinue}
-                        title={!canContinueToReview ? "Finish extraction first" : ""}
-                    >
-                        Continue to Review
-                    </Button>
-                </div>
-            </CardContent>
-        </Card>
-    );
-}
-
-// ---------- Small UI pieces ----------
-function UnifiedProgress({
-    title,
-    value,
-    rightText,
-    leftIcon,
-}: {
-    title: string;
-    value: number;
-    rightText: string;
-    leftIcon?: React.ReactNode;
-}) {
-    return (
-        <div className="rounded-xl border bg-background p-3">
-            <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                    {leftIcon ?? <CheckCircle2 className="h-4 w-4 text-muted-foreground" />}
-                    <p className="text-xs text-muted-foreground">{title}</p>
-                </div>
-                <p className="text-xs text-muted-foreground">{rightText}</p>
-            </div>
-            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-muted">
-                <div className="h-full bg-primary transition-all" style={{ width: `${value}%` }} />
+                            </Card>
+                        );
+                    })
+                )}
             </div>
         </div>
-    );
-}
-
-function DragDropBox({ onFiles }: { onFiles: (files: File[]) => void }) {
-    const inputRef = React.useRef<HTMLInputElement | null>(null);
-    const [isOver, setIsOver] = React.useState(false);
-
-    function handleDrop(e: React.DragEvent<HTMLDivElement>) {
-        e.preventDefault();
-        e.stopPropagation();
-        setIsOver(false);
-
-        const files = Array.from(e.dataTransfer.files ?? []);
-        if (files.length) onFiles(files);
-    }
-
-    function handleBrowse(e: React.ChangeEvent<HTMLInputElement>) {
-        const files = Array.from(e.target.files ?? []);
-        if (files.length) onFiles(files);
-        e.target.value = "";
-    }
-
-    return (
-        <div
-            className={`mt-4 rounded-2xl border bg-background p-6 transition-colors ${isOver ? "border-primary bg-primary/5" : "border-dashed"
-                }`}
-            onDragEnter={(e) => {
-                e.preventDefault();
-                setIsOver(true);
-            }}
-            onDragOver={(e) => {
-                e.preventDefault();
-                setIsOver(true);
-            }}
-            onDragLeave={(e) => {
-                e.preventDefault();
-                setIsOver(false);
-            }}
-            onDrop={handleDrop}
-            role="button"
-            tabIndex={0}
-            onClick={() => inputRef.current?.click()}
-            onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") inputRef.current?.click();
-            }}
-            aria-label="Upload invoices"
-        >
-            <input
-                ref={inputRef}
-                type="file"
-                multiple
-                accept="application/pdf,image/*"
-                className="hidden"
-                onChange={handleBrowse}
-            />
-
-            <div className="flex flex-col items-center text-center">
-                <div className="grid h-12 w-12 place-items-center rounded-2xl bg-muted">
-                    <FileUp className="h-5 w-5 text-muted-foreground" />
-                </div>
-                <p className="mt-3 text-sm font-medium">Drag & drop invoices here</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                    or click to browse (PDF, JPG, PNG)
-                </p>
-            </div>
-        </div>
-    );
-}
-
-function InvoiceStatusPill({ status }: { status: MatchStatus }) {
-    const s = String(status);
-
-    const cls =
-        s === "Matched"
-            ? "bg-primary/10 text-primary border-primary/20"
-            : s === "Needs Review"
-                ? "bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/20"
-                : s === "No Match"
-                    ? "bg-muted text-muted-foreground border-muted-foreground/10"
-                    : s === "Failed"
-                        ? "bg-destructive/10 text-destructive border-destructive/20"
-                        : "bg-muted text-muted-foreground border-muted-foreground/10";
-
-    return (
-        <span
-            className={`inline-flex items-center rounded-full border px-2 py-1 text-[11px] font-medium ${cls}`}
-        >
-            {s}
-        </span>
     );
 }
