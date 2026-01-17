@@ -17,6 +17,20 @@ import type {
     MatchStatus,
 } from "./types";
 
+function updateResultByUploadId(uploadId: string, patch: Partial<ExtractResult>) {
+    setResults((prev) =>
+        prev.map((r) => (r.uploadId === uploadId ? { ...r, ...patch } : r))
+    );
+}
+
+
+function truncateFilename(name: string, max = 32) {
+    if (!name) return "";
+    if (name.length <= max) return name;
+    return name.slice(0, Math.max(0, max - 1)) + "…";
+}
+
+
 // ---------- Safe helpers (no `any`) ----------
 function isRecord(v: unknown): v is Record<string, unknown> {
     return typeof v === "object" && v !== null;
@@ -204,9 +218,11 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                 vendor: "—",
                 invoiceNumber: "—",
                 poNumber: "—",
+                totalAmount: null,
                 itemsCount: 0,
                 confidence: null,
                 notes: null,
+                storagePath: null,
             }))
         );
 
@@ -254,9 +270,11 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                         vendor: r.vendor ?? "—",
                         invoiceNumber: r.invoiceNumber ?? "—",
                         poNumber: r.poNumber ?? "—",
+                        totalAmount: r.totalAmount ?? null,
                         itemsCount: Array.isArray(r.items) ? r.items.length : 0,
                         confidence: typeof r.confidence === "number" ? r.confidence : null,
                         notes: typeof r.notes === "string" ? r.notes : null,
+                        storagePath: null,
                     } satisfies ExtractResult;
                 })
             );
@@ -400,24 +418,70 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                         results.map((r) => (
                             <div key={r.id} className="px-3 py-3">
                                 <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                                    <div className="min-w-0">
-                                        <p className="truncate text-sm font-semibold">{r.fileName}</p>
-                                        <p className="mt-1 text-xs text-muted-foreground">
-                                            Vendor: {r.vendor} • Invoice#: {r.invoiceNumber} • PO#:{" "}
-                                            {r.poNumber}
-                                        </p>
-                                        <p className="mt-1 text-xs text-muted-foreground">
-                                            Line items detected: {r.itemsCount}
-                                            {typeof r.confidence === "number"
-                                                ? ` • Match confidence: ${r.confidence}%`
-                                                : ""}
-                                        </p>
-                                        {r.notes && (
-                                            <p className="mt-1 text-xs text-muted-foreground">
-                                                {r.notes}
-                                            </p>
-                                        )}
+                                    <div className="flex items-start justify-between gap-3">
+                                        <div className="min-w-0">
+                                            {/* Vendor (bold) */}
+                                            <div className="truncate text-sm font-semibold">
+                                                {r.vendor || "Unknown Vendor"}
+                                            </div>
+
+                                            {/* Invoice# + PO# */}
+                                            <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                                                <span>
+                                                    Invoice#:{" "}
+                                                    <span className="font-medium text-foreground">
+                                                        {r.invoiceNumber || "-"}
+                                                    </span>
+                                                </span>
+                                                <span>
+                                                    PO#:{" "}
+                                                    <span className="font-medium text-foreground">{r.poNumber || "-"}</span>
+                                                </span>
+                                            </div>
+
+                                            {/* Total + Items in 1 clean row (no container) */}
+                                            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                                                <span>
+                                                    Total:{" "}
+                                                    <span className="font-medium text-foreground tabular-nums">
+                                                        {typeof r.totalAmount === "number"
+                                                            ? r.totalAmount.toLocaleString("en-US", {
+                                                                style: "currency",
+                                                                currency: "USD",
+                                                            })
+                                                            : "-"}
+                                                    </span>
+                                                </span>
+
+                                                <span>•</span>
+
+                                                <span>
+                                                    Items:{" "}
+                                                    <span className="font-medium text-foreground">{r.itemsCount}</span>
+                                                </span>
+
+                                                {typeof r.confidence === "number" ? (
+                                                    <>
+                                                        <span>•</span>
+                                                        <span>
+                                                            Confidence:{" "}
+                                                            <span className="font-medium text-foreground">{r.confidence}%</span>
+                                                        </span>
+                                                    </>
+                                                ) : null}
+                                            </div>
+
+                                            {/* Filename (very small) */}
+                                            <div className="mt-1 truncate text-[10px] text-muted-foreground"
+                                                title={r.fileName}
+                                            >
+                                                {truncateFilename(r.fileName, 32)}
+                                            </div>
+                                        </div>
                                     </div>
+
+
+
 
                                     <div className="flex items-center gap-2">
                                         <InvoiceStatusPill status={r.status} />

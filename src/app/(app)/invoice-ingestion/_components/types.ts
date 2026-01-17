@@ -41,10 +41,16 @@ export type ExtractResult = {
   uploadId: string | null;
   fileName: string;
   status: MatchStatus;
+
   vendor: string;
   invoiceNumber: string;
   poNumber: string;
+
+  totalAmount: number | null; // ✅ ADD THIS
+
   itemsCount: number;
   confidence: number | null;
   notes: string | null;
+  storagePath: string | null;
 };
+
