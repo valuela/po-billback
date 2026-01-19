@@ -1,13 +1,23 @@
 "use client";
 
 import * as React from "react";
-import { UploadCloud, FileText, Loader2, CheckCircle2, XCircle } from "lucide-react";
+import {
+    UploadCloud,
+    FileText,
+    Loader2,
+    CheckCircle2,
+    XCircle,
+    ArrowRight,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 
 import { createClient } from "@/utils/supabase/client";
+
+import RecentInvoices from "./recent-invoices";
+
 
 import type {
     UploadFile,
@@ -16,6 +26,11 @@ import type {
     MatchStatus,
 } from "../_components/types";
 
+type Row = ExtractResult & {
+    processingStage?: "Uploading" | "Extracting" | "Matching" | "Saving" | "Done";
+    processingProgress?: number; // 0..100
+};
+
 function truncateFilename(name: string, max = 32) {
     if (!name) return "";
     if (name.length <= max) return name;
@@ -23,14 +38,14 @@ function truncateFilename(name: string, max = 32) {
 }
 
 function isPdf(file: File) {
-    return file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+    return (
+        file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")
+    );
 }
 
-function badgeVariantForStatus(status: MatchStatus):
-    | "default"
-    | "secondary"
-    | "destructive"
-    | "outline" {
+function badgeVariantForStatus(
+    status: MatchStatus
+): "default" | "secondary" | "destructive" | "outline" {
     if (status === "Matched") return "default";
     if (status === "Needs Review") return "secondary";
     if (status === "No Match") return "outline";
@@ -42,26 +57,64 @@ function labelForStatus(status: MatchStatus) {
     return status;
 }
 
+function fileKey(f: File) {
+    return `${f.name}::${f.size}`;
+}
+
 export default function IngestStep({ onContinue }: { onContinue: () => void }) {
     const [uploads, setUploads] = React.useState<UploadFile[]>([]);
-    const [results, setResults] = React.useState<ExtractResult[]>([]);
+    const [results, setResults] = React.useState<Row[]>([]);
     const [isBusy, setIsBusy] = React.useState(false);
+    const [dragActive, setDragActive] = React.useState(false);
+    const [infoMsg, setInfoMsg] = React.useState<string | null>(null);
+
     const isBusyRef = React.useRef(false);
     const pendingRef = React.useRef<UploadFile[]>([]);
-    const [dragActive, setDragActive] = React.useState(false);
+    const uploadsRef = React.useRef<UploadFile[]>([]);
+    const inputRef = React.useRef<HTMLInputElement | null>(null);
 
-    function updateResultByUploadId(uploadId: string, patch: Partial<ExtractResult>) {
+    React.useEffect(() => {
+        uploadsRef.current = uploads;
+    }, [uploads]);
+
+    function updateResultByUploadId(uploadId: string, patch: Partial<Row>) {
         setResults((prev) =>
             prev.map((r) => (r.uploadId === uploadId ? { ...r, ...patch } : r))
         );
     }
 
+    function openPicker() {
+        inputRef.current?.click();
+    }
+
     function addFiles(fileList: FileList | File[]) {
+        setInfoMsg(null);
+
         const arr = Array.from(fileList);
         const pdfs = arr.filter(isPdf);
         if (pdfs.length === 0) return;
 
-        const newUploads = pdfs.map((file): UploadFile => ({
+        // Detect duplicates in the current session (same filename + size)
+        const existing = new Set(uploadsRef.current.map((u) => fileKey(u.file)));
+        const uniqueFiles: File[] = [];
+        const duplicates: File[] = [];
+
+        for (const f of pdfs) {
+            const k = fileKey(f);
+            if (existing.has(k)) duplicates.push(f);
+            else uniqueFiles.push(f);
+        }
+
+        if (duplicates.length > 0) {
+            setInfoMsg(
+                `Skipped ${duplicates.length} duplicate file${duplicates.length > 1 ? "s" : ""
+                }.`
+            );
+        }
+
+        if (uniqueFiles.length === 0) return;
+
+        const newUploads = uniqueFiles.map((file): UploadFile => ({
             id: crypto.randomUUID(),
             file,
             status: "uploading",
@@ -70,12 +123,12 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
 
         setUploads((prev) => [...newUploads, ...prev]);
 
-        // enqueue new uploads for processing
+        // enqueue only NEW unique uploads
         pendingRef.current.push(...newUploads);
         void kickProcess();
 
-        // Create placeholders right away (so UI shows immediately)
-        const placeholders = newUploads.map((u): ExtractResult => ({
+        // placeholders for immediate UI
+        const placeholders = newUploads.map((u): Row => ({
             id: crypto.randomUUID(),
             uploadId: u.id,
             fileName: u.file.name,
@@ -88,6 +141,9 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
             confidence: null,
             notes: null,
             storagePath: null,
+
+            processingStage: "Uploading",
+            processingProgress: 10,
         }));
 
         setResults((prev) => [...placeholders, ...prev]);
@@ -117,10 +173,11 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
             const uploadId = currentUploads[i].id;
 
             if (s.status === "fulfilled") {
-                // Mark upload done and attach storagePath
                 updateResultByUploadId(uploadId, {
                     storagePath: s.value.storagePath,
                     vendor: "Uploaded ✓",
+                    processingStage: "Extracting",
+                    processingProgress: 25,
                 });
 
                 setUploads((prev) =>
@@ -131,6 +188,8 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                     status: "Failed",
                     vendor: "Upload failed",
                     notes: s.reason instanceof Error ? s.reason.message : "Upload failed",
+                    processingStage: "Done",
+                    processingProgress: 100,
                 });
 
                 setUploads((prev) =>
@@ -139,15 +198,16 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
             }
         });
 
-        // return only successful uploads (to be processed)
+        // return only successful uploads
         const ok = settled
             .map((s, i) => ({ s, u: currentUploads[i] }))
             .filter((x) => x.s.status === "fulfilled")
             .map((x) => ({
                 uploadId: x.u.id,
                 fileName: x.u.file.name,
-                storagePath: (x.s as PromiseFulfilledResult<{ uploadId: string; storagePath: string }>).value
-                    .storagePath,
+                storagePath: (
+                    x.s as PromiseFulfilledResult<{ uploadId: string; storagePath: string }>
+                ).value.storagePath,
             }));
 
         return ok;
@@ -159,16 +219,28 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
     ) {
         let idx = 0;
 
-        async function runOne(x: { uploadId: string; fileName: string; storagePath: string }) {
+        async function runOne(x: {
+            uploadId: string;
+            fileName: string;
+            storagePath: string;
+        }) {
             updateResultByUploadId(x.uploadId, {
                 status: "Processing",
-                vendor: "Extracting & matching…",
+                vendor: "Extracting…",
                 invoiceNumber: "—",
                 poNumber: "—",
                 totalAmount: null,
                 itemsCount: 0,
                 confidence: null,
                 notes: null,
+                processingStage: "Extracting",
+                processingProgress: 35,
+            });
+
+            updateResultByUploadId(x.uploadId, {
+                processingStage: "Matching",
+                processingProgress: 70,
+                vendor: "Matching…",
             });
 
             const res = await fetch("/api/invoice-extract-match", {
@@ -188,12 +260,23 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                 updateResultByUploadId(x.uploadId, {
                     status: "Failed",
                     vendor: "Failed",
-                    notes: "error" in json ? json.error ?? "Failed to process invoice" : "Failed to process invoice",
+                    notes:
+                        "error" in json
+                            ? json.error ?? "Failed to process invoice"
+                            : "Failed to process invoice",
+                    processingStage: "Done",
+                    processingProgress: 100,
                 });
                 return;
             }
 
             const api = json.result;
+
+            updateResultByUploadId(x.uploadId, {
+                processingStage: "Saving",
+                processingProgress: 90,
+                vendor: "Saving…",
+            });
 
             updateResultByUploadId(x.uploadId, {
                 status: api.status ?? "Needs Review",
@@ -204,6 +287,8 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                 itemsCount: api.items?.length ?? 0,
                 confidence: typeof api.confidence === "number" ? api.confidence : null,
                 notes: null,
+                processingStage: "Done",
+                processingProgress: 100,
             });
         }
 
@@ -216,7 +301,9 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
             }
         }
 
-        await Promise.all(Array.from({ length: Math.max(1, concurrency) }, () => worker()));
+        await Promise.all(
+            Array.from({ length: Math.max(1, concurrency) }, () => worker())
+        );
     }
 
     async function kickProcess() {
@@ -229,38 +316,44 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
         setIsBusy(true);
 
         try {
-            // 1) Upload everything ASAP (parallel)
             const uploaded = await uploadAllToStorageImmediate(batch);
-
-            // 2) Queue ONLY extract+match (2 at a time)
             await processExtractMatchQueue(uploaded, 2);
-
-            // ✅ auto-continue once this batch is done
-            const hasAnySuccess = results.some((r) => r.status !== "Failed");
-            if (hasAnySuccess) onContinue();
-
+            // ✅ Stay on Step 1 (no auto jump)
         } finally {
             isBusyRef.current = false;
             setIsBusy(false);
 
-            // if user added more files while busy, run again
             if (pendingRef.current.length > 0) {
                 void kickProcess();
             }
         }
     }
 
-    // Start is automatic; button removed
-    const hasQueued = uploads.some((u) => u.status === "uploading");
+    const hasAnyFinished =
+        results.some((r) => r.status !== "Processing") && results.length > 0;
+
+    const canGoReview =
+        results.some(
+            (r) => r.status !== "Processing" && r.status !== "Failed"
+        ) && results.length > 0;
 
     return (
         <div className="space-y-4">
             <Card className="p-4">
                 <div
                     className={[
-                        "relative rounded-xl border border-dashed p-6 transition",
+                        "relative rounded-xl border border-dashed p-6 transition cursor-pointer",
                         dragActive ? "bg-muted/50" : "bg-background",
                     ].join(" ")}
+                    role="button"
+                    tabIndex={0}
+                    onClick={openPicker}
+                    onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            openPicker();
+                        }
+                    }}
                     onDragEnter={(e) => {
                         e.preventDefault();
                         setDragActive(true);
@@ -283,33 +376,55 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                         <div className="grid h-12 w-12 place-items-center rounded-2xl bg-muted">
                             <UploadCloud className="h-5 w-5" />
                         </div>
+
                         <div>
-                            <p className="text-sm font-medium">Drag & drop invoices here</p>
-                            <p className="text-xs text-muted-foreground">PDF only • You can upload multiple files</p>
+                            <p className="text-sm font-medium">
+                                Drag & drop invoices here, or click anywhere to upload
+                            </p>
+                            <p className="text-xs text-muted-foreground">
+                                PDF only • You can upload multiple files
+                            </p>
                         </div>
 
                         <div className="mt-2 flex items-center gap-2">
                             <Button
                                 type="button"
                                 variant="outline"
-                                onClick={() => {
-                                    const el = document.getElementById("invoice-files") as HTMLInputElement | null;
-                                    el?.click();
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    openPicker();
                                 }}
                             >
                                 Choose files
                             </Button>
 
-                            {isBusy || hasQueued ? (
+                            {isBusy ? (
                                 <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
                                     <Loader2 className="h-4 w-4 animate-spin" />
                                     Processing
                                 </div>
                             ) : null}
+
+                            <Button
+                                type="button"
+                                className="ml-1"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onContinue();
+                                }}
+                                disabled={!canGoReview}
+                            >
+                                Go to Review
+                                <ArrowRight className="ml-2 h-4 w-4" />
+                            </Button>
                         </div>
 
+                        {infoMsg ? (
+                            <div className="mt-2 text-xs text-muted-foreground">{infoMsg}</div>
+                        ) : null}
+
                         <input
-                            id="invoice-files"
+                            ref={inputRef}
                             className="hidden"
                             type="file"
                             accept="application/pdf"
@@ -326,11 +441,7 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
 
             {/* Results */}
             <div className="space-y-2">
-                {results.length === 0 ? (
-                    <div className="rounded-xl border bg-background p-8 text-center text-sm text-muted-foreground">
-                        Upload PDFs to begin.
-                    </div>
-                ) : (
+                {(
                     results.map((r) => {
                         const statusIcon =
                             r.status === "Processing" ? (
@@ -347,28 +458,34 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                                     <div className="min-w-0">
                                         <div className="flex items-center gap-2">
                                             <FileText className="h-4 w-4 text-muted-foreground" />
-                                            <Badge variant={badgeVariantForStatus(r.status)} className="gap-1">
+                                            <Badge
+                                                variant={badgeVariantForStatus(r.status)}
+                                                className="gap-1"
+                                            >
                                                 {statusIcon}
                                                 {labelForStatus(r.status)}
                                             </Badge>
                                         </div>
 
-                                        {/* Vendor */}
                                         <div className="mt-2 truncate text-sm font-semibold">
                                             {r.vendor || "Unknown Vendor"}
                                         </div>
 
-                                        {/* Invoice# + PO# */}
                                         <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                                             <span>
-                                                Invoice#: <span className="font-medium text-foreground">{r.invoiceNumber || "-"}</span>
+                                                Invoice#:{" "}
+                                                <span className="font-medium text-foreground">
+                                                    {r.invoiceNumber || "-"}
+                                                </span>
                                             </span>
                                             <span>
-                                                PO#: <span className="font-medium text-foreground">{r.poNumber || "-"}</span>
+                                                PO#:{" "}
+                                                <span className="font-medium text-foreground">
+                                                    {r.poNumber || "-"}
+                                                </span>
                                             </span>
                                         </div>
 
-                                        {/* Total + Items */}
                                         <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                                             <span>
                                                 Total:{" "}
@@ -385,7 +502,10 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                                             <span>•</span>
 
                                             <span>
-                                                Items: <span className="font-medium text-foreground">{r.itemsCount}</span>
+                                                Items:{" "}
+                                                <span className="font-medium text-foreground">
+                                                    {r.itemsCount}
+                                                </span>
                                             </span>
 
                                             {typeof r.confidence === "number" ? (
@@ -393,13 +513,34 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                                                     <span>•</span>
                                                     <span>
                                                         Confidence:{" "}
-                                                        <span className="font-medium text-foreground">{r.confidence}%</span>
+                                                        <span className="font-medium text-foreground">
+                                                            {r.confidence}%
+                                                        </span>
                                                     </span>
                                                 </>
                                             ) : null}
                                         </div>
 
-                                        {/* Filename */}
+                                        {r.status === "Processing" ? (
+                                            <div className="mt-2">
+                                                <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
+                                                    <span>{r.processingStage ?? "Processing"}</span>
+                                                    <span>
+                                                        {typeof r.processingProgress === "number"
+                                                            ? `${r.processingProgress}%`
+                                                            : ""}
+                                                    </span>
+                                                </div>
+
+                                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                                                    <div
+                                                        className="h-full rounded-full bg-primary transition-all duration-300"
+                                                        style={{ width: `${r.processingProgress ?? 15}%` }}
+                                                    />
+                                                </div>
+                                            </div>
+                                        ) : null}
+
                                         <div
                                             className="mt-1 truncate text-[10px] text-muted-foreground"
                                             title={r.fileName}
@@ -408,7 +549,9 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                                         </div>
 
                                         {r.notes ? (
-                                            <div className="mt-2 text-xs text-destructive">{r.notes}</div>
+                                            <div className="mt-2 text-xs text-destructive">
+                                                {r.notes}
+                                            </div>
                                         ) : null}
                                     </div>
                                 </div>
@@ -417,6 +560,9 @@ export default function IngestStep({ onContinue }: { onContinue: () => void }) {
                     })
                 )}
             </div>
+
+            <RecentInvoices />
+
         </div>
     );
 }
